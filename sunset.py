@@ -87,6 +87,151 @@ def _sample(series: list, indices: list[int], fn=max) -> float:
     return fn(vals) if vals else 0.0
 
 
+def _score_atmospheric(
+    humidity: float,
+    visibility: float,
+    wind: float,
+    precip: float,
+    precip_prob: float,
+    aod: float | None,
+) -> int:
+    """Score atmospheric conditions shared by both cloud and clear-sky paths."""
+    score = 0
+
+    # Humidity: dry air scatters light into vivid colors
+    if humidity < 40:
+        score += 15
+    elif humidity < 55:
+        score += 10
+    elif humidity < 70:
+        score += 3
+    else:
+        score -= 5
+
+    # Visibility: some haze enhances reds, too much kills it
+    vis_km = visibility / 1000
+    if 10 <= vis_km <= 30:
+        score += 10
+    elif 7 <= vis_km < 10 or 30 < vis_km <= 50:
+        score += 6
+    elif vis_km < 5:
+        score -= 8
+
+    # Wind: light wind preserves atmospheric layering
+    if wind < 12:
+        score += 5
+    elif wind < 20:
+        score += 2
+    elif wind > 30:
+        score -= 5
+
+    # Aerosol optical depth: moderate aerosols enhance scattering
+    if aod is not None:
+        if 0.05 <= aod <= 0.35:
+            score += 5
+        elif 0.35 < aod <= 0.6:
+            score += 2
+        elif aod > 0.8:
+            score -= 5
+
+    # Precipitation penalties
+    if precip > 0.5:
+        score -= 15
+    elif precip > 0:
+        score -= 8
+    if precip_prob > 70:
+        score -= 10
+    elif precip_prob > 40:
+        score -= 5
+
+    return score
+
+
+def _score_cloud_canvas(total: float, low: float, mid: float, high: float) -> int:
+    """Score for sunsets with cloud texture to reflect color."""
+    score = 0
+
+    # Low clouds block the sun at the horizon
+    if low < 15:
+        score += 20
+    elif low < 30:
+        score += 12
+    elif low < 50:
+        score += 4
+    else:
+        score -= 10
+
+    # Mid-level clouds (3-8km) are the prime reflectors
+    if 20 <= mid <= 55:
+        score += 18
+    elif 10 <= mid < 20 or 55 < mid <= 70:
+        score += 10
+    elif mid > 80:
+        score -= 5
+
+    # High clouds act as a projection screen
+    if 25 <= high <= 65:
+        score += 15
+    elif 10 <= high < 25 or 65 < high <= 80:
+        score += 8
+
+    # Interaction multipliers
+    if low < 25 and 20 <= mid <= 60 and 20 <= high <= 70:
+        score = int(score * 1.25)
+    elif low < 20 and 35 <= (mid + high) <= 90:
+        score = int(score * 1.15)
+
+    # Overcast penalty
+    if total > 90:
+        score = int(score * 0.4)
+    elif total > 80:
+        score = int(score * 0.6)
+
+    return score
+
+
+def _score_clear_sky(
+    total: float, low: float, humidity: float, visibility: float
+) -> int:
+    """Score for clear/near-clear sunsets — vivid gradient without clouds.
+
+    Clean air + dry atmosphere + unobstructed horizon = long atmospheric
+    path at sunset produces deep orange-red-purple gradients even with
+    no cloud canvas to reflect off of.
+    """
+    # Only applies when sky is mostly clear
+    if total > 30 or low > 15:
+        return 0
+
+    score = 35  # base: unobstructed horizon is always decent
+
+    # Dry air enhances color but high-latitude low sun angles produce
+    # vivid gradients even with moderate humidity — don't over-penalize.
+    if humidity < 40:
+        score += 20
+    elif humidity < 55:
+        score += 15
+    elif humidity < 70:
+        score += 8
+    elif humidity < 85:
+        score += 2
+    else:
+        score -= 5
+
+    # Visibility sweet spot — very clean air gives crisp gradients
+    vis_km = visibility / 1000
+    if vis_km >= 30:
+        score += 15
+    elif vis_km >= 15:
+        score += 10
+    elif vis_km >= 8:
+        score += 5
+    elif vis_km < 5:
+        score -= 10
+
+    return score
+
+
 def score_sunset(
     total: float,
     low: float,
@@ -99,103 +244,18 @@ def score_sunset(
     precip_prob: float,
     aod: float | None,
 ) -> int:
-    """Rate sunset quality 0-100 using multi-factor scoring with interaction effects."""
-    score = 0
+    """Rate sunset quality 0-100.
 
-    # --- Cloud layering (50 pts max before multipliers) ---
+    Two scoring tracks — cloud-canvas (dramatic with texture) and clear-sky
+    (vivid gradient) — plus shared atmospheric factors. Takes the better track.
+    """
+    atmo = _score_atmospheric(humidity, visibility, wind, precip, precip_prob, aod)
+    cloud = _score_cloud_canvas(total, low, mid, high)
+    clear = _score_clear_sky(total, low, humidity, visibility)
 
-    # Low clouds block the sun at the horizon. Fewer = better.
-    if low < 15:
-        score += 20
-    elif low < 30:
-        score += 12
-    elif low < 50:
-        score += 4
-    else:
-        score -= 10
+    score = max(cloud, clear) + atmo
 
-    # Mid-level clouds (3-8km) are the prime reflectors of sunset color.
-    if 20 <= mid <= 55:
-        score += 18
-    elif 10 <= mid < 20 or 55 < mid <= 70:
-        score += 10
-    elif mid > 80:
-        score -= 5
-
-    # High clouds act as a projection screen for reds/oranges.
-    if 25 <= high <= 65:
-        score += 15
-    elif 10 <= high < 25 or 65 < high <= 80:
-        score += 8
-
-    # --- Humidity (15 pts max) ---
-    # Dry air scatters light into vivid colors; humid air mutes them.
-    if humidity < 40:
-        score += 15
-    elif humidity < 55:
-        score += 10
-    elif humidity < 70:
-        score += 3
-    else:
-        score -= 5
-
-    # --- Visibility (10 pts max) ---
-    # Some haze enhances reds via Rayleigh scattering; too much kills it.
-    vis_km = visibility / 1000
-    if 10 <= vis_km <= 30:
-        score += 10
-    elif 7 <= vis_km < 10 or 30 < vis_km <= 50:
-        score += 6
-    elif vis_km < 5:
-        score -= 8
-
-    # --- Wind (5 pts max) ---
-    # Light wind preserves atmospheric layering; strong wind mixes it away.
-    if wind < 12:
-        score += 5
-    elif wind < 20:
-        score += 2
-    elif wind > 30:
-        score -= 5
-
-    # --- Aerosol optical depth (5 pts max, optional) ---
-    # Moderate aerosols enhance scattering. Too thick = muddy.
-    if aod is not None:
-        if 0.05 <= aod <= 0.35:
-            score += 5
-        elif 0.35 < aod <= 0.6:
-            score += 2
-        elif aod > 0.8:
-            score -= 5
-
-    # --- Precipitation (penalty only) ---
-    if precip > 0.5:
-        score -= 15
-    elif precip > 0:
-        score -= 8
-
-    if precip_prob > 70:
-        score -= 10
-    elif precip_prob > 40:
-        score -= 5
-
-    # --- Interaction multipliers ---
-
-    # Ideal layering: clear low sky, textured mid+high clouds
-    if low < 25 and 20 <= mid <= 60 and 20 <= high <= 70:
-        score = int(score * 1.25)
-
-    # Clear horizon with cloud canvas above
-    elif low < 20 and 35 <= (mid + high) <= 90:
-        score = int(score * 1.15)
-
-    # Total overcast kills everything non-linearly
-    if total > 90:
-        score = int(score * 0.4)
-    elif total > 80:
-        score = int(score * 0.6)
-
-    # Active rain at sunset is a dealbreaker
+    # Active rain at sunset is a dealbreaker regardless of track
     if precip > 1.0:
         score = int(score * 0.3)
 
