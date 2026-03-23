@@ -28,4 +28,4 @@ jobs:
           LON: ${{ vars.LON }}
           TIMEZONE: ${{ vars.TIMEZONE }}
           THRESHOLD: ${{ vars.THRESHOLD }}
-        run: python sunset_bot.py
+        run: python main.py
